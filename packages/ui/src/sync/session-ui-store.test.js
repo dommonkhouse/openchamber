@@ -2073,6 +2073,42 @@ describe('routeMessage skill invocation', () => {
     expect(sendMessageCalls).toHaveLength(0);
   });
 
+  test('retries an empty first command list instead of sending the slash command as text', async () => {
+    let calls = 0;
+    liveLookup = async () => {
+      calls += 1;
+      return calls === 1 ? [] : [{ name: 'finish' }];
+    };
+
+    await routeMessage({
+      sessionId: 'session-skill',
+      directory: '/skills/project',
+      content: '/finish',
+      providerID: 'provider-a',
+      modelID: 'model-a',
+    });
+
+    expect(calls).toBe(2);
+    expect(sendCommandCalls).toHaveLength(1);
+    expect(sendCommandCalls[0].command).toBe('finish');
+    expect(sendMessageCalls).toHaveLength(0);
+  });
+
+  test('still sends plain text when the command list stays empty after retries', async () => {
+    liveLookup = async () => [];
+
+    await routeMessage({
+      sessionId: 'session-skill',
+      directory: '/skills/project',
+      content: '/finish',
+      providerID: 'provider-a',
+      modelID: 'model-a',
+    });
+
+    expect(sendCommandCalls).toHaveLength(0);
+    expect(sendMessageCalls).toHaveLength(1);
+  });
+
   test('fails the send instead of sending bare text when the skills load fails', async () => {
     liveSkillsLoad = async () => false;
 
@@ -2464,7 +2500,9 @@ describe('routeMessage skill invocation', () => {
       modelID: 'model-a',
     });
 
-    expect(liveLookupCalls).toEqual(['/skills/project']);
+    // One lookup plus the cold-start retries, all for the session's directory.
+    expect(liveLookupCalls.length).toBeGreaterThan(1);
+    expect(new Set(liveLookupCalls)).toEqual(new Set(['/skills/project']));
     expect(sendMessageCalls).toHaveLength(1);
     expect(sendCommandCalls).toHaveLength(0);
   });
@@ -2511,7 +2549,7 @@ describe('routeMessage skill invocation', () => {
       modelID: 'model-a',
     });
 
-    expect(liveLookupCalls).toEqual(['/skills/project']);
+    expect(new Set(liveLookupCalls)).toEqual(new Set(['/skills/project']));
     expect(sendCommandCalls).toHaveLength(0);
     expect(sendMessageCalls).toHaveLength(1);
   });

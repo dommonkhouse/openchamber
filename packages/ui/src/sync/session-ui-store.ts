@@ -164,6 +164,10 @@ export function resolveGoalObjective(content: string, directory: string | null |
 // Send routing — shell mode, slash commands, or normal prompt
 // ---------------------------------------------------------------------------
 
+/** How many times, and how far apart, to re-ask for a command list that came back empty. */
+const COMMAND_LIST_COLD_START_RETRIES = 4
+const COMMAND_LIST_COLD_START_DELAY_MS = 500
+
 export async function routeMessage(params: {
   runtimeKey?: string
   sessionId: string
@@ -274,10 +278,23 @@ export async function routeMessage(params: {
     // failed skills load is a send failure for the same reason. Commands keep
     // precedence when both lookups match.
     if (!matchedCommand && !matchedSkill) {
-      const [liveCommands, skillsLoaded] = await Promise.all([
+      const [firstCommands, skillsLoaded] = await Promise.all([
         opencodeClient.listCommands(requestDirectory),
         useSkillsStore.getState().loadSkills(requestDirectory),
       ])
+      let liveCommands = firstCommands
+      // OpenCode answers the first command list for a directory with an empty
+      // list while it is still loading that directory's config, then fills it
+      // in. A real project always has the built-in commands, so an empty list
+      // means "not loaded yet", not "no such command". Retry briefly before
+      // treating "/name" as plain text.
+      const isSkillName = () => skillsLoaded && selectAvailableSkillsForDirectory(useSkillsStore.getState(), requestDirectory)
+        .some((s) => s.name === cmdName)
+      for (let attempt = 0; attempt < COMMAND_LIST_COLD_START_RETRIES && liveCommands.length === 0 && !isSkillName(); attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, COMMAND_LIST_COLD_START_DELAY_MS))
+        assertRuntimeCurrent()
+        liveCommands = await opencodeClient.listCommands(requestDirectory)
+      }
       matchedCommand = liveCommands.find((c) => c.name === cmdName)
       if (!matchedCommand) {
         if (!skillsLoaded) {
