@@ -81,6 +81,17 @@ describe('openCommandStream', () => {
     expect(alive(pid)).toBe(false);
   });
 
+  it('lets the command end by its input first when it is given the time, and says whether it ended clean', async () => {
+    const ended = (script) => new Promise((resolve) => {
+      const stream = openCommandStream(node, ['-e', script], { exitGraceMs: 1_000, onExit: resolve });
+      streams.push(stream);
+      stream.once('data', () => stream.destroy());
+    });
+    const READY = 'process.stdout.write("ready");';
+    expect(await ended(`${READY} process.stdin.resume()`)).toEqual({ clean: true });
+    expect(await ended(`${READY} process.stdin.resume(); const flood = () => { while (process.stdout.write("x".repeat(65536))); process.stdout.once("drain", flood); }; flood(); setInterval(() => {}, 1000)`)).toEqual({ clean: false });
+  });
+
   it('emits timeout after the given silence, and not while bytes flow', async () => {
     const stream = open(node, ['-e', ECHO]);
     stream.resume();
@@ -94,6 +105,21 @@ describe('openCommandStream', () => {
     await new Promise((resolve) => { setTimeout(resolve, 300); });
     expect(timeouts).toBe(1);
     expect(stream.timeout).toBe(150);
+  });
+
+  it('takes a timeout listener off again when the timeout is cancelled with it, as a socket does', async () => {
+    // The http client sets and cancels a timeout with its listener on every request a pooled
+    // stream carries; left on, the listeners pile up across the stream's life.
+    const stream = open(node, ['-e', ECHO]);
+    stream.resume();
+    const listener = () => {};
+    for (let round = 0; round < 12; round += 1) {
+      stream.setTimeout(1_000, listener);
+      stream.setTimeout(0, listener);
+    }
+    expect(stream.listenerCount('timeout')).toBe(0);
+    stream.setTimeout(1_000, listener);
+    expect(stream.listenerCount('timeout')).toBe(1);
   });
 
   it('answers a command that cannot start with an error, not an exception', async () => {

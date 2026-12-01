@@ -1,4 +1,5 @@
 import type { NotificationPayload, NotificationsAPI } from '@openchamber/ui/lib/api/types';
+import { navigateFromNotification } from '@openchamber/ui/lib/router/notificationNavigation';
 
 const SW_READY_TIMEOUT_MS = 1500;
 const NOTIFICATION_DEDUPE_TTL_MS = 5000;
@@ -18,14 +19,26 @@ const buildSessionTargetUrl = (sessionId?: string): string | null => {
   return `/?session=${encodeURIComponent(trimmed)}`;
 };
 
+const buildTrackerItemTargetUrl = (itemUrl?: string, directory?: string): string | null => {
+  const url = itemUrl?.trim() ?? '';
+  if (!url) return null;
+  const params = new URLSearchParams({ item: url });
+  const folder = directory?.trim() ?? '';
+  if (folder) params.set('itemDir', folder);
+  return `/?${params.toString()}`;
+};
+
 type NotificationTarget = {
   url: string;
-  sessionId: string;
+  sessionId?: string;
 };
 
 const getNotificationTarget = (payload?: NotificationPayload): NotificationTarget | undefined => {
   const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : '';
-  if (!sessionId) return undefined;
+  if (!sessionId) {
+    const url = buildTrackerItemTargetUrl(payload?.itemUrl, payload?.directory);
+    return url ? { url } : undefined;
+  }
   const url = buildSessionTargetUrl(sessionId);
   if (!url) return undefined;
   return { url, sessionId };
@@ -33,6 +46,7 @@ const getNotificationTarget = (payload?: NotificationPayload): NotificationTarge
 
 type NotificationOptionsWithTarget = NotificationOptions & {
   data?: NotificationTarget;
+  renotify?: boolean;
 };
 
 const withNotificationTarget = (
@@ -43,6 +57,9 @@ const withNotificationTarget = (
     body: payload?.body,
     tag: payload?.tag,
   };
+  if (payload?.tag) {
+    options.renotify = true;
+  }
   if (target) {
     options.data = target;
   }
@@ -58,6 +75,7 @@ const focusOrOpenNotificationTarget = (target?: NotificationTarget): void => {
     if (!target) return;
     const current = `${window.location.pathname}${window.location.search}`;
     if (current === target.url) return;
+    if (navigateFromNotification(target.url)) return;
     window.location.assign(target.url);
   } catch {
     // Navigation is best-effort; the notification was already shown.
@@ -204,9 +222,9 @@ const notifyWithWebAPI = async (payload?: NotificationPayload): Promise<boolean>
     return false;
   }
 
-  // Background push is the delivery channel when the web/PWA client is not
-  // focused. Keep the main notification toggle and templates enabled, but avoid
-  // also showing the same foreground notification from a hidden page.
+
+
+
   if (!isClientFocused() && await hasActivePushSubscription()) {
     return true;
   }
@@ -216,8 +234,8 @@ const notifyWithWebAPI = async (payload?: NotificationPayload): Promise<boolean>
   }
 
   try {
-    // Some installed PWAs expose Notification.permission but only allow
-    // notifications through an active service worker registration.
+
+
     if (await notifyWithServiceWorker(payload)) {
       return true;
     }
@@ -258,6 +276,8 @@ const notifyWithDesktop = async (payload?: NotificationPayload): Promise<boolean
         kind: payload?.kind,
         sessionId: payload?.sessionId,
         directory: payload?.directory,
+        itemUrl: payload?.itemUrl,
+        runtimeKey: payload?.runtimeKey,
         requireHidden: payload?.requireHidden,
         showWhenFocused: payload?.showWhenFocused,
       },

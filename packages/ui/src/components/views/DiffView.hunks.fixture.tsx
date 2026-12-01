@@ -54,11 +54,11 @@ const installFixtureDom = () => {
   const originals = new Map<string, PropertyDescriptor | undefined>();
   for (const [name, value] of Object.entries({
     window: dom, Window: dom.Window, document: dom.document, navigator: dom.navigator, location: dom.location, localStorage: dom.localStorage,
-    Element: dom.Element, HTMLElement: dom.HTMLElement, HTMLInputElement: dom.HTMLInputElement, HTMLButtonElement: dom.HTMLButtonElement, Node: dom.Node,
+    Element: dom.Element, HTMLElement: dom.HTMLElement, HTMLInputElement: dom.HTMLInputElement, HTMLTextAreaElement: dom.HTMLTextAreaElement, HTMLButtonElement: dom.HTMLButtonElement, Node: dom.Node,
     ShadowRoot: dom.ShadowRoot, Document: dom.Document, Worker: FixtureHighlightWorker,
     SVGElement: dom.SVGElement, DocumentFragment: dom.DocumentFragment, Text: dom.Text, Range: dom.Range,
     customElements: dom.customElements, CSSStyleSheet: dom.CSSStyleSheet,
-    Event: dom.Event, CustomEvent: dom.CustomEvent, KeyboardEvent: dom.KeyboardEvent, MouseEvent: dom.MouseEvent,
+    Event: dom.Event, CustomEvent: dom.CustomEvent, KeyboardEvent: dom.KeyboardEvent, MouseEvent: dom.MouseEvent, PointerEvent: dom.PointerEvent,
     MutationObserver: dom.MutationObserver, ResizeObserver: dom.ResizeObserver, IntersectionObserver: dom.IntersectionObserver,
     getComputedStyle: dom.getComputedStyle.bind(dom), requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
     cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom), IS_REACT_ACT_ENVIRONMENT: true,
@@ -87,8 +87,18 @@ const installFixtureDom = () => {
   return { dom, restore };
 };
 
-export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' | 'cold-single', layout: 'inline' | 'side-by-side' = 'inline') {
+export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' | 'cold-single', layout: 'inline' | 'side-by-side' = 'inline', wrapLines = false) {
   const { dom, restore } = installFixtureDom();
+  // happy-dom does no layout. Give the code column and every hunk marker the
+  // geometry Chromium reports: markers mid-column, and no box at all for a
+  // column Pierre lays out as `display: contents` (wrapped split view).
+  const measure = dom.Element.prototype.getBoundingClientRect;
+  dom.Element.prototype.getBoundingClientRect = function (this: Element) {
+    if (this.matches('[data-hunk-action-target]')) return new dom.DOMRect(0, 300, 600, 0);
+    if (this.matches('pre[data-diff-type="split"][data-overflow="wrap"] [data-code]')) return new dom.DOMRect();
+    if (this.matches('[data-code], [data-content]')) return new dom.DOMRect(0, 100, 600, 1800);
+    return measure.call(this);
+  };
   const { createRoot } = await import('react-dom/client');
   const { I18nProvider } = await import('@/lib/i18n');
   const { RuntimeAPIContext } = await import('@/contexts/runtimeAPIContext');
@@ -109,6 +119,7 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
   let openedPatch: string | null = null;
   let historical = false;
   let failReads = false;
+  let contentRevision = 0;
   let normalReads = 0;
   let mutations = 0;
   const makePatch = (full: boolean, version = currentVersion) => {
@@ -151,10 +162,10 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
   document.body.append(container);
   const root = createRoot(container);
   const render = () => act(async () => root.render(<I18nProvider><SyncProvider sdk={opencodeClient.getSdkClient()} directory=""><RuntimeAPIContext.Provider value={apis}>
-    <MultiFileDiffEntry directory="/repo" file={file} layout={layout} wrapLines={false} isSelected={false}
+    <MultiFileDiffEntry directory="/repo" file={file} layout={layout} wrapLines={wrapLines} isSelected={false}
       isExpanded isMounted onSelect={() => {}} onExpandedChange={() => {}} registerSectionRef={() => {}}
       showOpenInEditorAction onOpenInEditor={(_path, diff) => { openedPatch = diff?.patch ?? null; }}
-      hunkActionsEnabled={!historical} loadFullFiles={fullContext}
+      hunkActionsEnabled={!historical} loadFullFiles={fullContext} contentRevision={contentRevision}
       initialDiffData={historical ? { original: '', modified: '', patch: makePatch(false), contextMode: 'patch' } : null} />
   </RuntimeAPIContext.Provider></SyncProvider></I18nProvider>));
   const click = async (selector: string) => {
@@ -176,6 +187,8 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
           expect(target?.style.height).toBe('0px');
           expect(slot?.closest('[data-line-annotation]')).not.toBeNull();
           if (layout === 'side-by-side') expect(slot?.closest('[data-additions]')).not.toBeNull();
+          // The control sits over the hunk's last line, above its marker, unclamped mid-file.
+          expect(Number.parseFloat(target?.style.getPropertyValue('--oc-hunk-action-offset') ?? '0')).toBeLessThan(0);
         }
         return;
       }
@@ -211,7 +224,9 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
       await waitForActions(changes.length);
       expect(container.querySelectorAll('[data-hunk-actions]')).toHaveLength(changes.length);
       expect(normalReads).toBe(2);
-      await click('button[title="Open this file in editor at change"]');
+      // The header mounts its file actions on first hover or focus.
+      await act(async () => document.querySelector<HTMLElement>('[role="button"][tabindex="0"]')?.focus());
+      await click('button[aria-label="Open this file in editor at change"]');
       expect(openedPatch).toContain('+v2-changed1\n');
       await click('button[aria-label="Stage hunk 1"]');
       expect(mutations).toBe(1);
@@ -220,6 +235,32 @@ export async function exerciseDiffHunkActions(snapshotCase?: 'cold' | 'cached' |
     await waitForActions(3);
     expect(container.querySelectorAll('[data-hunk-actions]')).toHaveLength(3);
     expect(normalReads).toBe(1);
+    // The pointer comes to rest on the second hunk while a refresh is reading the diff.
+    deferVersions = true;
+    contentRevision += 1;
+    await render();
+    expect(container.querySelector('[data-hunk-actions]')).toBeNull();
+    const line = [...container.querySelector('diffs-container')?.shadowRoot?.querySelectorAll('[data-content] [data-line]') ?? []]
+      .find((row) => row.textContent?.includes('changed25'));
+    if (!line) throw new Error('Missing the second hunk');
+    await act(async () => {
+      line.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, composed: true, pointerType: 'mouse' }));
+    });
+    deferVersions = false;
+    await act(async () => releaseCanonical?.());
+    await waitForActions(3);
+    const revealed = () => [...container.querySelectorAll<HTMLElement>('[data-hunk-actions]')]
+      .filter((actions) => !actions.firstElementChild?.classList.contains('opacity-0'))
+      .map((actions) => actions.dataset.hunkActions);
+    expect(revealed()).toEqual(['1']);
+    // It leaves straight out: the rebuilt diff never saw it enter a line.
+    await act(async () => {
+      container.querySelector('diffs-container')?.dispatchEvent(
+        new PointerEvent('pointerout', { bubbles: true, composed: true, pointerType: 'mouse' }),
+      );
+    });
+    expect(revealed()).toEqual([]);
+    normalReads = 1;
     fullContext = true;
     await render();
     await waitForActions(3);
@@ -344,6 +385,18 @@ export async function exerciseTrailingContextExpansion(layout: 'inline' | 'side-
     await render('end');
     await waitFor('the partial diff at the end', () => shadowText().includes(`changed${changedIndex}`));
     expect(container.querySelector('[data-oc-trailing-expand]')).toBeNull();
+
+    // Single hunk starting at line 1 (e.g. top-of-file import edit on a moved file):
+    // must stay partial so the trailing expand row appears and loads the full tail.
+    changedIndex = 3;
+    await render('top');
+    await waitFor('the partial diff at the top', () => shadowText().includes('changed3'));
+    await waitFor('the trailing row at the top', () => container.querySelector('[data-oc-trailing-expand]') !== null);
+    await act(async () => container.querySelector<HTMLElement>('[data-oc-trailing-expand]')?.click());
+    await waitFor('the expanded tail from the top', () => shadowText().includes('line26'));
+    expect(fullReads).toBe(2);
+    expect(shadowText()).toContain('123 unmodified lines');
+    expect(container.querySelector('[data-oc-trailing-expand]')).toBeNull();
   } finally {
     await act(async () => root.unmount());
     await restore();
@@ -432,7 +485,7 @@ export async function exerciseMobileComparisonContextExpansion() {
   try {
     await act(async () => root.render(<I18nProvider><SyncProvider sdk={opencodeClient.getSdkClient()} directory=""><RuntimeAPIContext.Provider value={createWebAPIs()}>
       <MobileChangesPane rootDirectory="/repo" visible initialDiff={null}
-        repository={{ rootIsGitRepo: true, gitDirectory: '/repo', nestedRepos: null, nestedRepoSelection: null }} />
+        repository={{ rootIsGitRepo: true, gitDirectory: '/repo', nestedRepos: null, nestedRepoSelection: null, repositoryOptions: null, repositoriesKnown: true, unreadable: null }} />
     </RuntimeAPIContext.Provider></SyncProvider></I18nProvider>));
     await click('[aria-label="Select change mode"]');
     const commitMode = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((element) => element.textContent === 'Commit');
@@ -457,6 +510,71 @@ export async function exerciseMobileComparisonContextExpansion() {
     expect(fullReads).toBe(2);
     expect(shadowText()).not.toContain('line73');
     expect(container.querySelector('[data-oc-trailing-expand]')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    await restore();
+  }
+}
+
+// Hidden whitespace drops a re-indented hunk, keeps the real edit, withholds
+// the hunk actions that would also apply the hidden whitespace, and turns a
+// whitespace-only file into a note.
+export async function exerciseHiddenWhitespace() {
+  const { dom, restore } = installFixtureDom();
+  const { createRoot } = await import('react-dom/client');
+  const { I18nProvider } = await import('@/lib/i18n');
+  const { RuntimeAPIContext } = await import('@/contexts/runtimeAPIContext');
+  const { createWebAPIs } = await import('../../../../web/src/api/index');
+  const { MultiFileDiffEntry } = await import('@/components/views/DiffView');
+  const { SyncProvider } = await import('@/sync/sync-context');
+  const { opencodeClient } = await import('@/lib/opencode/client');
+  const { useGitStore } = await import('@/stores/useGitStore');
+  const header = `diff --git a/file.txt b/file.txt\nindex ${'a'.repeat(40)}..${'b'.repeat(40)} 100644\n--- a/file.txt\n+++ b/file.txt\n`;
+  const reindented = '@@ -1,6 +1,6 @@\n-line0\n-line1\n-line2\n+  line0\n+  line1\n+  line2\n line3\n line4\n line5\n';
+  const edited = '@@ -28,7 +28,7 @@\n line27\n line28\n line29\n-line30\n+changed30\n line31\n line32\n line33\n';
+  let patch = header + reindented + edited;
+  const file = { path: 'file.txt', index: 'M', working_dir: 'M', insertions: 4, deletions: 4, isNew: false };
+  const status: GitStatus = { current: 'feature', tracking: null, ahead: 0, behind: 0, files: [file], isClean: false, diffStats: { staged: {}, working: { 'file.txt': { insertions: 4, deletions: 4 } } } };
+  const base = createWebAPIs();
+  const apis = { ...base, git: { ...base.git,
+    checkIsGitRepository: async () => true,
+    getGitStatus: async () => status,
+    getGitDiff: async () => ({ diff: patch, submodule: null }),
+  } };
+  useGitStore.getState().setActiveDirectory('/repo');
+  const container = document.createElement('div');
+  container.dataset.diffVirtualRoot = '';
+  container.getBoundingClientRect = () => new dom.DOMRect(0, 0, 1280, 2000);
+  Object.defineProperty(container, 'clientHeight', { value: 2000 });
+  document.body.append(container);
+  const root = createRoot(container);
+  const render = (key: string, hideWhitespace: boolean) => act(async () => root.render(<I18nProvider><SyncProvider sdk={opencodeClient.getSdkClient()} directory=""><RuntimeAPIContext.Provider value={apis}>
+    <MultiFileDiffEntry key={key} directory="/repo" file={file} layout="inline" wrapLines={false} hideWhitespace={hideWhitespace} isSelected={false}
+      isExpanded isMounted onSelect={() => {}} onExpandedChange={() => {}} registerSectionRef={() => {}} hunkActionsEnabled />
+  </RuntimeAPIContext.Provider></SyncProvider></I18nProvider>));
+  const shadowText = () => container.querySelector('diffs-container')?.shadowRoot?.textContent ?? '';
+  const waitFor = async (label: string, condition: () => boolean) => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (workerFailures.length > 0) throw workerFailures[0];
+      if (condition()) return;
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
+    throw new Error(`Timed out waiting for ${label}: ${shadowText().slice(-400)}`);
+  };
+  try {
+    await render('both', false);
+    await waitFor('both hunks with actions', () => container.querySelectorAll('[data-hunk-actions]').length === 2);
+    expect(shadowText()).toContain('line1');
+
+    await render('both', true);
+    await waitFor('the edit alone', () => shadowText().includes('changed30') && !shadowText().includes('line1'));
+    expect(container.querySelector('[data-hunk-actions]')).toBeNull();
+
+    patch = header + reindented;
+    await render('whitespace-only', true);
+    await waitFor('the whitespace note', () => container.textContent?.includes('Only whitespace changed in this file.') === true);
+    expect(container.querySelector('diffs-container')).toBeNull();
   } finally {
     await act(async () => root.unmount());
     await restore();

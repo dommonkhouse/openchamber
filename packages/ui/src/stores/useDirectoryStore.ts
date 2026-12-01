@@ -3,9 +3,10 @@ import { devtools } from 'zustand/middleware';
 import { opencodeClient } from '@/lib/opencode/client';
 import { getNormalizedParentDirectory, normalizePath } from '@/lib/pathNormalization';
 import { getDesktopHomeDirectory, isVSCodeRuntime } from '@/lib/desktop';
-import { getVSCodeBootstrapConfig } from '@/lib/vscodeBootstrap';
-import { subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
+import { getVSCodeBootstrapConfig, isVSCodeWithoutWorkspace } from '@/lib/vscodeBootstrap';
+import { getRuntimeKey, subscribeRuntimeEndpointChanged } from '@/lib/runtime-switch';
 import { updateDesktopSettings } from '@/lib/persistence';
+import { getChatsRoot, resolveChatsRootDirectory } from '@/lib/chatDirectories';
 import { useFileSearchStore } from '@/stores/useFileSearchStore';
 import { streamDebugEnabled } from '@/stores/utils/streamDebug';
 import { getDeferredSafeStorage } from './utils/safeStorage';
@@ -24,29 +25,32 @@ interface DirectoryStore {
   goBack: () => void;
   goForward: () => void;
   goToParent: () => void;
-  goHome: () => Promise<void>;
-  synchronizeHomeDirectory: (path: string) => void;
-  /**
-   * Forgets a working directory that belonged to another host. The directory
-   * is unknown until the host now connected names its home, which then becomes
-   * the directory through `synchronizeHomeDirectory`.
-   */
+  goToNoProjectDirectory: () => Promise<void>;
+  synchronizeHomeDirectory: (path: string, chatsRoot?: string | null) => void;
   resetForRuntimeSwitch: () => void;
 }
 
-/**
- * No working directory yet: the host has not named its home and nothing else
- * set one. The state at a browser's first visit before login, and after
- * `resetForRuntimeSwitch`.
- */
 export const isDirectoryUnknown = (state: Pick<DirectoryStore, 'currentDirectory' | 'isHomeReady'>): boolean =>
-  !state.isHomeReady && state.currentDirectory === '/';
+  !state.isHomeReady && (state.currentDirectory === '/' || state.currentDirectory === '');
+
+const noProjectDirectory = (home: string, chatsRoot: string | null | undefined): string =>
+  isVSCodeWithoutWorkspace() ? chatsRoot || '' : (!isVSCodeRuntime() && chatsRoot) || home;
+
+const resolveChatsRoot = async (): Promise<string | null> => {
+  if (isVSCodeRuntime() && !isVSCodeWithoutWorkspace()) return null;
+  const runtimeKey = getRuntimeKey();
+  try {
+    const root = await resolveChatsRootDirectory();
+    if (getRuntimeKey() !== runtimeKey) return null;
+    if (isVSCodeWithoutWorkspace()) await opencodeClient.createDirectory(root);
+    return root;
+  } catch {
+    return null;
+  }
+};
 
 let cachedHomeDirectory: string | null = null;
 let homeResolveGeneration = 0;
-// Whether a home may be guessed when the host does not name one. The guesses
-// (system info, the desktop shell's home, the one stored in this window) all
-// describe the host this window booted on, so a switch to another host ends it.
 let bootHomeFallbacksApply = true;
 const safeStorage = getDeferredSafeStorage();
 const persistedLastDirectory = safeStorage.getItem('lastDirectory');
@@ -158,24 +162,10 @@ const normalizeHomeCandidate = (value?: string | null) => {
   return normalized && normalized !== '/' ? normalized : null;
 };
 
-const persistResolvedHome = (resolved: string) => {
-  cachedHomeDirectory = resolved;
-  if (typeof window !== 'undefined') {
-    safeStorage.setItem('homeDirectory', resolved);
-  }
-  void updateDesktopSettings({ homeDirectory: resolved });
-  return resolved;
-};
-
 const initializeHomeDirectory = async () => {
-  const acceptCandidate = (candidate?: string | null) => {
-    const normalized = normalizeHomeCandidate(candidate);
-    return normalized ? persistResolvedHome(normalized) : null;
-  };
-
   try {
     const fsHome = await opencodeClient.getFilesystemHome();
-    const resolved = acceptCandidate(fsHome);
+    const resolved = normalizeHomeCandidate(fsHome);
     if (resolved) {
       return resolved;
     }
@@ -183,18 +173,13 @@ const initializeHomeDirectory = async () => {
     console.warn('Failed to obtain filesystem home directory:', filesystemError);
   }
 
-  // Everything below is a guess: system info derives a home from the stored
-  // last directory, and the fallbacks after it describe the host this window
-  // booted on. After a switch to another host only that host's own answer
-  // counts. Until it gives one (before login it answers 401) the home stays
-  // unknown, and it is resolved again once the user is authenticated there.
   if (!bootHomeFallbacksApply) {
     return '/';
   }
 
   try {
     const info = await opencodeClient.getSystemInfo();
-    const resolved = acceptCandidate(info?.homeDirectory);
+    const resolved = normalizeHomeCandidate(info?.homeDirectory);
     if (resolved) {
       return resolved;
     }
@@ -204,7 +189,7 @@ const initializeHomeDirectory = async () => {
 
   try {
     const desktopHome = await getDesktopHomeDirectory();
-    const resolved = acceptCandidate(desktopHome);
+    const resolved = normalizeHomeCandidate(desktopHome);
     if (resolved) {
       return resolved;
     }
@@ -213,7 +198,7 @@ const initializeHomeDirectory = async () => {
   }
 
   const fallback = getHomeDirectory();
-  const resolvedFallback = acceptCandidate(fallback);
+  const resolvedFallback = normalizeHomeCandidate(fallback);
   if (resolvedFallback) {
     return resolvedFallback;
   }
@@ -239,13 +224,13 @@ const initialCurrentDirectory = (() => {
   if (persisted && !isVSCodeRuntime()) {
     return resolveDirectoryPath(persisted, initialHomeDirectory);
   }
-  return initialHomeDirectory;
+  return isVSCodeRuntime() && !isVSCodeWithoutWorkspace() ? initialHomeDirectory : '';
 })();
 
 if (initialCurrentDirectory) {
   opencodeClient.setDirectory(initialCurrentDirectory);
 }
-const initialIsHomeReady = Boolean(initialHomeDirectory && initialHomeDirectory !== '/');
+const initialIsHomeReady = Boolean(initialHomeDirectory && initialHomeDirectory !== '/' && initialCurrentDirectory);
 
 export const useDirectoryStore = create<DirectoryStore>()(
   devtools(
@@ -345,29 +330,48 @@ export const useDirectoryStore = create<DirectoryStore>()(
         if (parent) setDirectory(parent);
       },
 
-      goHome: async () => {
-        const homeDir =
-          cachedHomeDirectory ||
-          get().homeDirectory ||
-          (await initializeHomeDirectory());
-        get().setDirectory(homeDir);
+      goToNoProjectDirectory: async () => {
+        const runtimeKey = getRuntimeKey();
+        const leaving = get().currentDirectory;
+        const [homeDir, chatsRoot] = await Promise.all([
+          cachedHomeDirectory || get().homeDirectory || initializeHomeDirectory(),
+          resolveChatsRoot(),
+        ]);
+        if (getRuntimeKey() !== runtimeKey || get().currentDirectory !== leaving) return;
+        const directory = noProjectDirectory(homeDir, chatsRoot);
+        opencodeClient.setDirectory(directory);
+        invalidateFileSearchCache();
+        safeStorage.removeItem('lastDirectory');
+        void updateDesktopSettings({ lastDirectory: '' });
+        set((state) => {
+          const alreadyCurrent = state.directoryHistory[state.historyIndex] === directory;
+          const newHistory = alreadyCurrent ? state.directoryHistory : [...state.directoryHistory.slice(0, state.historyIndex + 1), directory];
+          return {
+            currentDirectory: directory,
+            directoryHistory: newHistory,
+            historyIndex: alreadyCurrent ? state.historyIndex : newHistory.length - 1,
+            hasPersistedDirectory: false,
+            isHomeReady: true,
+            isSwitchingDirectory: false,
+          };
+        });
       },
 
-      synchronizeHomeDirectory: (homePath: string) => {
+      synchronizeHomeDirectory: (homePath: string, chatsRoot?: string | null) => {
         const state = get();
         const resolvedHome = homePath;
         cachedHomeDirectory = resolvedHome;
         const needsUpdate = state.homeDirectory !== resolvedHome;
         const savedLastDirectory = safeStorage.getItem('lastDirectory');
         const hasSavedLastDirectory = typeof savedLastDirectory === 'string' && savedLastDirectory.length > 0;
-        // An unknown directory adopts the resolved home whatever is stored:
-        // after a host switch the stored last directory is the previous host's.
+        const fallbackDirectory = noProjectDirectory(resolvedHome, chatsRoot);
         const shouldReplaceCurrent =
           isDirectoryUnknown(state) ||
           (!hasSavedLastDirectory &&
           (
             state.currentDirectory === '/' ||
             state.currentDirectory === state.homeDirectory ||
+            state.currentDirectory === getChatsRoot() ||
             !state.currentDirectory
           ));
 
@@ -387,15 +391,16 @@ export const useDirectoryStore = create<DirectoryStore>()(
         const historyChanged = resolvedHistory.some((entry, index) => entry !== state.directoryHistory[index]);
         const currentChanged = Boolean(resolvedCurrent && resolvedCurrent !== state.currentDirectory);
 
+        const awaitingChatsRoot = shouldReplaceCurrent && (!isVSCodeRuntime() || isVSCodeWithoutWorkspace()) && !chatsRoot;
         const updates: Partial<DirectoryStore> = {
           homeDirectory: resolvedHome,
           hasPersistedDirectory: hasSavedLastDirectory,
-          isHomeReady: resolvedReady
+          isHomeReady: resolvedReady && !awaitingChatsRoot,
         };
 
         if (shouldReplaceCurrent) {
-          updates.currentDirectory = resolvedHome;
-          updates.directoryHistory = [resolvedHome];
+          updates.currentDirectory = fallbackDirectory;
+          updates.directoryHistory = [fallbackDirectory];
           updates.historyIndex = 0;
           updates.isSwitchingDirectory = false;
         } else if (currentChanged || historyChanged) {
@@ -407,21 +412,20 @@ export const useDirectoryStore = create<DirectoryStore>()(
 
         set(() => updates as Partial<DirectoryStore>);
 
-        if ((shouldReplaceCurrent || currentChanged) && resolvedReady) {
-          const nextDirectory = shouldReplaceCurrent ? resolvedHome : (resolvedCurrent as string);
+        if ((shouldReplaceCurrent || currentChanged) && resolvedReady && !awaitingChatsRoot) {
+          const nextDirectory = shouldReplaceCurrent ? fallbackDirectory : (resolvedCurrent as string);
           opencodeClient.setDirectory(nextDirectory);
           invalidateFileSearchCache();
-          safeStorage.setItem('lastDirectory', nextDirectory);
-          void updateDesktopSettings({ lastDirectory: nextDirectory });
-
+          if (!shouldReplaceCurrent) {
+            safeStorage.setItem('lastDirectory', nextDirectory);
+            void updateDesktopSettings({ lastDirectory: nextDirectory });
+          }
         }
 
         void updateDesktopSettings({ homeDirectory: resolvedHome });
       },
 
       resetForRuntimeSwitch: () => {
-        // Nothing is stored or sent: the stored last directory is the previous
-        // host's to keep, and the new host's settings are not this path's.
         opencodeClient.setDirectory(undefined);
         invalidateFileSearchCache();
         set({
@@ -443,14 +447,14 @@ export const useDirectoryStore = create<DirectoryStore>()(
 
 let pendingHomeResolution: Promise<void> | null = null;
 
-// Only the newest resolution may commit: an older one can finish later with a
-// worse answer (the previous host's home after a runtime switch).
 const resolveHomeDirectory = (): Promise<void> => {
   const generation = ++homeResolveGeneration;
-  const resolution: Promise<void> = initializeHomeDirectory()
-    .then((home) => {
+  const resolution: Promise<void> = Promise.all([initializeHomeDirectory(), resolveChatsRoot()])
+    .then(([home, chatsRoot]) => {
       if (generation !== homeResolveGeneration) return;
-      useDirectoryStore.getState().synchronizeHomeDirectory(home);
+      const resolvedHome = normalizeHomeCandidate(home);
+      if (resolvedHome) safeStorage.setItem('homeDirectory', resolvedHome);
+      useDirectoryStore.getState().synchronizeHomeDirectory(home, chatsRoot);
     })
     .finally(() => {
       if (pendingHomeResolution === resolution) pendingHomeResolution = null;
@@ -459,14 +463,6 @@ const resolveHomeDirectory = (): Promise<void> => {
   return resolution;
 };
 
-/**
- * Resolves the home directory again when the startup attempt could not. A
- * server with a UI password answers /api/fs/home only after login, so on a
- * browser's first visit the attempt at page load falls back to "/". The
- * session gate calls this right after authentication, before the app mounts.
- * A resolution still in flight is awaited first rather than superseded: on a
- * server without a password it is the one that succeeds.
- */
 export const ensureHomeDirectoryResolved = async (): Promise<void> => {
   if (pendingHomeResolution) await pendingHomeResolution;
   if (useDirectoryStore.getState().isHomeReady) return;
@@ -476,17 +472,10 @@ export const ensureHomeDirectoryResolved = async (): Promise<void> => {
 if (typeof window !== 'undefined') {
   void resolveHomeDirectory();
 
-  // Host switches happen in place (no page reload), so the home directory
-  // must be re-resolved from the new runtime's authoritative source instead
-  // of keeping the previous host's value cached.
   subscribeRuntimeEndpointChanged((detail) => {
     if (detail.runtimeKey !== detail.previousRuntimeKey) bootHomeFallbacksApply = false;
     cachedHomeDirectory = null;
-    // A lookup still in flight belongs to the previous endpoint from here on.
     homeResolveGeneration += 1;
-    // Other subscribers of this same event rebind the client to the new
-    // endpoint. A lookup started here would still reach the previous host and
-    // take its home for the new one's, so it starts once they have all run.
     queueMicrotask(() => void resolveHomeDirectory());
   });
 }

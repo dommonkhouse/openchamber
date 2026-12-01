@@ -82,6 +82,9 @@ describe('spaceEventDropCode', () => {
     ['a created session that lands outside', event('session.created', { sessionID: 's1', location: { directory: '/home/me' } }, `/spaces/${ID}/repo`), SPACE_DROP_CODES.eventOutsideRoot],
     ['a moved session that lands outside', event('session.moved', { sessionID: 's1', location: { directory: `/spaces/${OTHER}` } }, `/spaces/${ID}/repo`), SPACE_DROP_CODES.eventOutsideRoot],
     ['an event that names a host session', event('session.execution.started', { sessionID: 'host-1' }), SPACE_DROP_CODES.eventHostSession],
+    ['a job update for a host session', event('experimental.job.updated', { info: { kind: 'image', id: 'image_1', sessionID: 'host-1' } }), SPACE_DROP_CODES.eventHostSession],
+    ['a job update of its own session', event('experimental.job.updated', { info: { kind: 'image', id: 'image_1', sessionID: 's1' } }), null],
+    ['a shell started for a host session', event('shell.created', { info: { id: 'sh_1', metadata: { sessionID: 'host-1' } } }), SPACE_DROP_CODES.eventHostSession],
     ['not an object', 'text', SPACE_DROP_CODES.malformed],
   ])('%s', (_name, payload, code) => {
     expect(spaceEventDropCode({ spaceId: ID, payload, isHostSessionId: (id) => id === 'host-1' })).toBe(code);
@@ -103,8 +106,8 @@ describe('mergeSessionLists', () => {
     expect(merged.cursor).toEqual({ next: 'abc' });
     // A space whose project is not registered on this host is marked with no project and no directory.
     expect(merged.spaces).toEqual([
-      { id: ID, name: 'First', state: 'complete', sessions: 1, projectDirectory: '/home/me/repo', directory: `/spaces/${ID}/repo` },
-      { id: OTHER, name: '', state: 'stale', sessions: 2, projectDirectory: null, directory: null },
+      { id: ID, name: 'First', taskTitle: null, state: 'complete', sessions: 1, projectDirectory: '/home/me/repo', directory: `/spaces/${ID}/repo` },
+      { id: OTHER, name: '', taskTitle: null, state: 'stale', sessions: 2, projectDirectory: null, directory: null },
     ]);
   });
 });
@@ -131,6 +134,19 @@ describe('createSpaceSessionIndex', () => {
     expect(index.snapshot()[0].state).toBe('partial');
   });
 
+  it('drops the catalog events of OpenCode\'s own locations inside the space without a log line', () => {
+    const logs = [];
+    const index = createSpaceSessionIndex({ logger: { warn: (line) => logs.push(line) } });
+    expect(index.acceptSpaceEvent(ID, { type: 'skill.updated', location: { directory: '/home/space/.config/opencode' }, data: {} })).toBe(false);
+    expect(index.acceptSpaceEvent(ID, { type: 'provider.updated', location: { directory: '/home/space' }, data: {} })).toBe(false);
+    expect(logs).toEqual([]);
+    // Any other directory outside the root is still said.
+    expect(index.acceptSpaceEvent(ID, { type: 'session.created', data: { sessionID: 's9', location: { directory: '/home/spaces/other' } } })).toBe(false);
+    expect(index.acceptSpaceEvent(ID, { type: 'session.created', data: { sessionID: 's8', location: { directory: '/tmp' } } })).toBe(false);
+    expect(logs).toHaveLength(2);
+    expect(logs[0]).toContain('space_event_outside_root');
+  });
+
   it('learns the host\'s ids from its list and its events, and lets no space take them', () => {
     const logs = [];
     const index = createSpaceSessionIndex({ logger: { warn: (line) => logs.push(line) } });
@@ -153,6 +169,10 @@ describe('createSpaceSessionIndex', () => {
     // Nor may another space speak for it in any other event.
     expect(index.acceptSpaceEvent(OTHER, { type: 'session.execution.started', data: { sessionID: 's1' } })).toBe(false);
     expect(index.acceptSpaceEvent(ID, { type: 'session.execution.started', data: { sessionID: 's1' } })).toBe(true);
+    // Nor through a record it carries: a background job's or a shell's session.
+    expect(index.acceptSpaceEvent(OTHER, { type: 'experimental.job.updated', data: { info: { kind: 'image', id: 'image_1', sessionID: 's1' } } })).toBe(false);
+    expect(index.acceptSpaceEvent(OTHER, { type: 'shell.created', data: { info: { id: 'sh_1', metadata: { sessionID: 's1' } } } })).toBe(false);
+    expect(index.acceptSpaceEvent(ID, { type: 'experimental.job.updated', data: { info: { kind: 'image', id: 'image_1', sessionID: 's1' } } })).toBe(true);
     expect(index.acceptSpaceList(OTHER, [record('s1', `/spaces/${OTHER}/repo`)], { complete: true }).records).toEqual([]);
     index.forget(ID);
     expect(index.claimedBy('s1')).toBeNull();

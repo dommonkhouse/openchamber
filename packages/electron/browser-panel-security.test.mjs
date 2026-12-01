@@ -2,10 +2,49 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  applyBrowserPanelUserAgent,
   browserPanelPermissionAuditDetails,
+  browserPanelWindowOpenTarget,
+  electronUserAgent,
+  plainChromeUserAgent,
   shouldAllowBrowserPanelCertificateError,
   shouldAllowBrowserPanelPermission,
 } from './browser-panel-security.mjs';
+
+test('opens a scripted popup as a window, so a sign-in can post back to its opener', () => {
+  assert.equal(browserPanelWindowOpenTarget({
+    url: 'https://accounts.google.com/o/oauth2/auth',
+    disposition: 'new-window',
+    hasPostBody: false,
+  }), 'popup');
+});
+
+test('opens a scripted popup in a tab the agent can drive while an agent acts on the page', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com/result', disposition: 'new-window', hasPostBody: false, agentActing: true }), 'agent-tab');
+});
+
+test('keeps a form posted into a popup a window while an agent acts, since a tab could only repeat it as a GET', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com/submit', disposition: 'new-window', hasPostBody: true, agentActing: true }), 'popup');
+});
+
+test('opens a link meant for a new tab in a panel tab, in front or behind as asked', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com', disposition: 'foreground-tab', hasPostBody: false }), 'tab');
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com', disposition: 'background-tab', hasPostBody: false }), 'background-tab');
+});
+
+test('keeps a POST form aimed at a new tab in place, since a tab could only repeat it as a GET', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com/submit', disposition: 'foreground-tab', hasPostBody: true }), 'in-place');
+});
+
+test('refuses windows for anything that is not a web address', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'file:///etc/passwd', disposition: 'new-window', hasPostBody: false }), 'deny');
+  assert.equal(browserPanelWindowOpenTarget({ url: 'javascript:alert(1)', disposition: 'foreground-tab', hasPostBody: false }), 'deny');
+  assert.equal(browserPanelWindowOpenTarget({ url: 'not a url', disposition: 'new-window', hasPostBody: false }), 'deny');
+});
+
+test('loads any other http(s) request in the opening page', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com', disposition: 'other', hasPostBody: false }), 'in-place');
+});
 
 test('allows focused pages to copy through the system clipboard', () => {
   assert.equal(shouldAllowBrowserPanelPermission({
@@ -99,4 +138,37 @@ test('does not bypass other certificate failures or malformed URLs', () => {
     url: 'not a url',
     error: 'net::ERR_CERT_AUTHORITY_INVALID',
   }), false);
+});
+
+test('plainChromeUserAgent drops the app and Electron tokens', () => {
+  const electronDefault = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) OpenChamber/2.1.1 Chrome/140.0.7339.41 Electron/38.1.0 Safari/537.36';
+  assert.equal(
+    plainChromeUserAgent(electronDefault),
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Safari/537.36',
+  );
+  const chrome = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+  assert.equal(plainChromeUserAgent(chrome), chrome);
+});
+
+test('electronUserAgent names Electron once, where its default agent does', () => {
+  const plain = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Safari/537.36';
+  const expected = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Electron/38.1.0 Safari/537.36';
+  assert.equal(electronUserAgent(plain, '38.1.0'), expected);
+  assert.equal(electronUserAgent(expected, '38.1.0'), expected);
+});
+
+test('Google sign-in gets one user agent that names Electron, other hosts the plain one', () => {
+  const plain = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Safari/537.36';
+  let sessionUserAgent = plain.replace(' Safari/', ' Electron/38.1.0 Safari/');
+  let listener = null;
+  applyBrowserPanelUserAgent({
+    getUserAgent: () => sessionUserAgent,
+    setUserAgent: (value) => { sessionUserAgent = value; },
+    webRequest: { onBeforeSendHeaders: (filter, handler) => { listener = { filter, handler }; } },
+  }, '38.1.0');
+  assert.equal(sessionUserAgent, plain);
+  assert.deepEqual(listener.filter.urls, ['https://accounts.google.com/*', 'https://accounts.youtube.com/*']);
+  let sent = null;
+  listener.handler({ requestHeaders: { Accept: '*/*', 'user-agent': plain } }, (answer) => { sent = answer.requestHeaders; });
+  assert.deepEqual(sent, { Accept: '*/*', 'User-Agent': electronUserAgent(plain, '38.1.0') });
 });

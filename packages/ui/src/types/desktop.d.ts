@@ -5,13 +5,17 @@ declare global {
     __OPENCHAMBER_HOME__?: string;
     __OPENCHAMBER_MACOS_MAJOR__?: number;
     __OPENCHAMBER_LOCAL_ORIGIN__?: string;
-    __OPENCHAMBER_ELECTRON__?: { runtime?: string; arch?: string; trayEnabled?: boolean };
+    __OPENCHAMBER_SSH_FORWARD_API_URL__?: string;
+    __OPENCHAMBER_ELECTRON__?: { runtime?: string; arch?: string; trayEnabled?: boolean; nativeFrame?: boolean };
     __OPENCHAMBER_PLATFORM__?: string;
     __OPENCHAMBER_DESKTOP_BOOT_OUTCOME__?: DesktopBootOutcome;
+    __OPENCHAMBER_STARTUP_CONTENT_READY__?: () => void;
+    __OPENCHAMBER_LOCAL_SERVER_STARTED__?: boolean;
   }
 
   interface WebviewElement extends HTMLElement {
-    loadURL(url: string): void;
+    loadURL(url: string, options?: { httpReferrer?: { url: string; policy: string } }): Promise<void>;
+    clearHistory(): void;
     goBack(): void;
     goForward(): void;
     canGoBack(): boolean;
@@ -24,6 +28,7 @@ declare global {
     getURL(): string;
     getTitle(): string;
     isLoading(): boolean;
+    isCrashed(): boolean;
     getWebContentsId(): number;
     openDevTools(): void;
     closeDevTools(): void;
@@ -40,6 +45,7 @@ declare global {
           preload?: string;
           nodeintegration?: string;
           allowpopups?: string;
+          webpreferences?: string;
           ref?: React.Ref<WebviewElement>;
         },
         WebviewElement

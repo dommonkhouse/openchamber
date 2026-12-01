@@ -58,6 +58,7 @@ const installWindowMock = (overrides?: {
         removeItem: (key: string) => storage.delete(key),
       },
       location: {
+        origin: 'https://app.example',
         pathname: overrides?.pathname ?? '/',
         search: overrides?.search ?? '',
         assign,
@@ -94,6 +95,58 @@ afterEach(() => {
 });
 
 describe('web notifications API', () => {
+  it('switches from another session without reloading when the app router is mounted', async () => {
+    const assign = vi.fn();
+    const focus = vi.fn();
+    installWindowMock({ search: '?session=ses_other', focus, assign });
+    installFocusedDocument();
+    installEmptyNavigator();
+    const captured: CapturedNotification[] = [];
+    installNotificationMock(() => undefined, captured);
+    const { listenForNotificationNavigation } = await import('@openchamber/ui/lib/router/notificationNavigation');
+    const accept = vi.fn(() => true);
+    const cleanup = listenForNotificationNavigation(accept);
+    try {
+      const { createWebNotificationsAPI } = await import('./notifications');
+      await createWebNotificationsAPI().notifyAgentCompletion({ title: 'Ready', sessionId: 'ses_target' });
+      const instance = captured[0].instance;
+      instance.onclick?.call(instance, new Event('click'));
+      expect(assign).not.toHaveBeenCalled();
+      expect(accept).toHaveBeenCalledWith(new URL('https://app.example/?session=ses_target'));
+      expect(focus).toHaveBeenCalledOnce();
+      expect(instance.close).toHaveBeenCalledOnce();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('opens the pull request a notification names in the running app', async () => {
+    const assign = vi.fn();
+    installWindowMock({ search: '?session=ses_other', focus: vi.fn(), assign });
+    installFocusedDocument();
+    installEmptyNavigator();
+    const captured: CapturedNotification[] = [];
+    installNotificationMock(() => undefined, captured);
+    const { listenForNotificationNavigation } = await import('@openchamber/ui/lib/router/notificationNavigation');
+    const accept = vi.fn((_url: URL) => true);
+    const cleanup = listenForNotificationNavigation(accept);
+    try {
+      const { createWebNotificationsAPI } = await import('./notifications');
+      await createWebNotificationsAPI().notifyAgentCompletion({
+        title: 'Merged', kind: 'pull-request', itemUrl: 'https://github.com/acme/app/pull/7', directory: '/work/app',
+      });
+      const instance = captured[0].instance;
+      instance.onclick?.call(instance, new Event('click'));
+      expect(assign).not.toHaveBeenCalled();
+      const target = accept.mock.calls[0]?.[0];
+      if (!target) throw new Error('the click did not navigate');
+      expect(target.searchParams.get('item')).toBe('https://github.com/acme/app/pull/7');
+      expect(target.searchParams.get('itemDir')).toBe('/work/app');
+    } finally {
+      cleanup();
+    }
+  });
+
   it('deduplicates repeated foreground notifications by tag', async () => {
     installWindowMock();
     const created: Array<{ title: string; options?: NotificationOptions }> = [];
@@ -107,6 +160,50 @@ describe('web notifications API', () => {
 
     expect(created).toHaveLength(1);
     expect(created[0]?.title).toBe('Ready');
+  });
+
+  it.each(['service-worker', 'constructor'])('re-alerts for later turns without duplicating delivery through the %s', async (delivery) => {
+    installWindowMock();
+    installFocusedDocument();
+    installEmptyNavigator();
+    const shown: Array<{ title: string; options?: NotificationOptions }> = [];
+    installNotificationMock((title, options) => shown.push({ title, options }));
+    if (delivery === 'service-worker') {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          serviceWorker: {
+            getRegistration: async () => ({
+              active: {},
+              showNotification: async (title: string, options?: NotificationOptions) => {
+                shown.push({ title, options });
+              },
+            }),
+          },
+        },
+      });
+    }
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const { createWebNotificationsAPI } = await import('./notifications');
+    const api = createWebNotificationsAPI();
+    const payload = { title: 'Ready', body: 'First turn', tag: 'ready-session', sessionId: 'session' };
+
+    await expect(api.notifyAgentCompletion(payload)).resolves.toBe(true);
+    await expect(api.notifyAgentCompletion(payload)).resolves.toBe(true);
+    expect(shown).toHaveLength(1);
+
+    clock.mockReturnValue(16_000);
+    await expect(api.notifyAgentCompletion({ ...payload, body: 'Second turn' })).resolves.toBe(true);
+
+    expect(shown).toHaveLength(2);
+    for (const notification of shown) {
+      expect(notification.options).toMatchObject({
+        tag: 'ready-session',
+        renotify: true,
+        data: { url: '/?session=session', sessionId: 'session' },
+      });
+    }
+    expect(shown[1]?.options?.body).toBe('Second turn');
   });
 
   it('defers hidden-page notification delivery to active push subscription without claiming foreground delivery', async () => {
@@ -283,8 +380,36 @@ describe('web notifications API', () => {
 
     expect(showNotification).toHaveBeenCalledTimes(1);
     expect(shown).toHaveLength(1);
+    expect(shown[0]?.options).not.toHaveProperty('renotify', true);
     // SAFETY: NotificationOptions.data carries our own { url, sessionId } target;
     // read the key only to assert it is omitted when there is no session.
     expect((shown[0]?.options as { data?: unknown } | undefined)?.data).toBeUndefined();
+  });
+
+  it('forwards the owning runtime key through the desktop bridge', async () => {
+    installWindowMock();
+    installFocusedDocument();
+    installEmptyNavigator();
+    const invoke = vi.fn(async () => null);
+    // SAFETY: `installWindowMock` installed `globalThis.window` for this test,
+    // so the asserted shape describes this own mock; the bridge reads only its
+    // `invoke`.
+    (globalThis.window as { __OPENCHAMBER_DESKTOP__?: unknown }).__OPENCHAMBER_DESKTOP__ = { invoke };
+
+    const { createWebNotificationsAPI } = await import('./notifications');
+    const api = createWebNotificationsAPI();
+
+    await expect(api.notifyAgentCompletion({
+      title: 'Ready',
+      body: 'Done',
+      tag: 'ready-ses_123',
+      sessionId: 'ses_123',
+      runtimeKey: 'host:abc123',
+    })).resolves.toBe(true);
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith('desktop_notify', {
+      payload: expect.objectContaining({ sessionId: 'ses_123', runtimeKey: 'host:abc123' }),
+    });
   });
 });

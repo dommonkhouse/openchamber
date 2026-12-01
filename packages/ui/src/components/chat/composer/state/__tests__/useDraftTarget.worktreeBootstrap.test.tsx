@@ -13,9 +13,7 @@ describe('useDraftTarget while a new worktree attaches', () => {
     dom = new Window({ url: 'http://localhost/' });
     Object.assign(globalThis, {
       window: dom,
-      Event: dom.Event,
-      CustomEvent: dom.CustomEvent,
-      document: dom.document,
+      document: dom.document, Event: dom.Event, CustomEvent: dom.CustomEvent,
       navigator: dom.navigator,
       localStorage: dom.localStorage,
       IS_REACT_ACT_ENVIRONMENT: true,

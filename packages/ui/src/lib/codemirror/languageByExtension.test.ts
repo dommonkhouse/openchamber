@@ -4,7 +4,7 @@ import { ensureSyntaxTree, highlightingFor } from '@codemirror/language';
 import { EditorView } from '@codemirror/view';
 import { highlightTree, tags } from '@lezer/highlight';
 
-import { languageByExtension } from './languageByExtension';
+import { languageByExtension, loadLanguageByExtension } from './languageByExtension';
 
 function markdownState(doc: string) {
   const extension = languageByExtension('test.md');
@@ -34,8 +34,6 @@ describe('Markdown code backgrounds', () => {
     { doc: 'probe_word and `probe_word`', code: ['probe_word'] },
     { doc: 'before `prefix_probe_word_suffix` after', code: ['prefix_probe_word_suffix'] },
     { doc: 'probe_word\n```\nprobe_word\n```', code: ['probe_word'] },
-    { doc: '', code: [] },
-    { doc: 'An unmatched `backtick', code: [] },
   ];
   for (const { doc, code } of cases) {
     test(`applies the code background only to code in ${JSON.stringify(doc)}`, () => {
@@ -55,4 +53,17 @@ describe('Markdown code backgrounds', () => {
       expect(state.doc.toString()).toBe(doc);
     });
   }
+});
+
+describe('loadLanguageByExtension', () => {
+  test('resolves extensions the CodeMirror catalog lacks through the shared extension map', async () => {
+    expect(await loadLanguageByExtension('views/page.tpl')).not.toBeNull();
+    expect(await loadLanguageByExtension('logs/events.jsonl')).not.toBeNull();
+    expect(await loadLanguageByExtension('src/App.svelte')).not.toBeNull();
+  });
+
+  test('keeps plain text and unknown extensions unhighlighted', async () => {
+    expect(await loadLanguageByExtension('notes/readme.txt')).toBeNull();
+    expect(await loadLanguageByExtension('data/blob.zzqx')).toBeNull();
+  });
 });

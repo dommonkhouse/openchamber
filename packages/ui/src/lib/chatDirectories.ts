@@ -1,12 +1,16 @@
 import { opencodeClient } from '@/lib/opencode/client';
 import { normalizePath } from '@/lib/pathNormalization';
 import { runtimeFetch } from '@/lib/runtime-fetch';
+import { captureRuntimeCleanup } from '@/lib/runtime-cleanup';
 import { getRuntimeKey } from '@/lib/runtime-switch';
+import { getSafeStorage } from '@/stores/utils/safeStorage';
+import { z } from 'zod';
 
 export const CHAT_DRAFT_PROJECT_ID = 'openchamber:chats';
 type ChatRoots = { configured: string; legacy: string; canonicalConfigured: string; canonicalLegacy: string };
 const chatsRootByRuntime = new Map<string, Promise<ChatRoots>>();
 const chatsRootCacheByRuntime = new Map<string, ChatRoots>();
+const chatsRootListeners = new Set<() => void>();
 
 const joinPath = (base: string, ...parts: string[]): string =>
   [base.replace(/[\\/]+$/, ''), ...parts].join('/');
@@ -16,23 +20,69 @@ function legacyRootForHome(home: string | null | undefined): string | null {
   return normalized ? joinPath(normalized, '.config', 'openchamber', 'chats') : null;
 }
 
+const DOT_SEGMENT = /(?:^|\/)\.\.?(?:\/|$)/;
+
 function isWithinRoot(directory: string, root: string): boolean {
-  return !directory.split('/').some((part) => part === '..' || part === '.')
-    && (directory === root || directory.startsWith(`${root}/`));
+  const inside = directory === root
+    || (directory.length > root.length && directory.charCodeAt(root.length) === 47 && directory.startsWith(root));
+  return inside && !DOT_SEGMENT.test(directory);
 }
+
+const storedRootsSchema = z.object({
+  configured: z.string().min(1),
+  legacy: z.string().min(1),
+  canonicalConfigured: z.string().min(1),
+  canonicalLegacy: z.string().min(1),
+});
+const storedRootsByRuntime = new Map<string, ChatRoots | null>();
+const storedRootsKey = (runtimeKey: string): string => `oc.chats-roots.v1.${runtimeKey}`;
+
+const readStoredRoots = (runtimeKey: string): ChatRoots | null => {
+  if (storedRootsByRuntime.has(runtimeKey)) return storedRootsByRuntime.get(runtimeKey) ?? null;
+  let roots: ChatRoots | null = null;
+  try {
+    roots = storedRootsSchema.safeParse(JSON.parse(getSafeStorage().getItem(storedRootsKey(runtimeKey)) ?? 'null')).data ?? null;
+  } catch {
+    roots = null;
+  }
+  storedRootsByRuntime.set(runtimeKey, roots);
+  return roots;
+};
+
+const storeRoots = (runtimeKey: string, roots: ChatRoots): void => {
+  storedRootsByRuntime.set(runtimeKey, roots);
+  try {
+    getSafeStorage().setItem(storedRootsKey(runtimeKey), JSON.stringify(roots));
+  } catch {
+    // An unwritable store only costs the next launch its early chats header.
+  }
+};
 
 function cachedRoots(): ChatRoots | undefined {
-  return chatsRootCacheByRuntime.get(getRuntimeKey());
+  const runtimeKey = getRuntimeKey();
+  return chatsRootCacheByRuntime.get(runtimeKey) ?? readStoredRoots(runtimeKey) ?? undefined;
 }
 
-export function getChatsRootFromDirectory(directory: string | null | undefined): string | null {
+const resolveChatsRoot = (directory: string, roots: ChatRoots): string | null => {
   const normalized = normalizePath(directory);
-  const roots = cachedRoots();
-  if (!normalized || !roots) return null;
-  // Canonical aliases come from the server's filesystem, not client-side case
-  // folding. Keep returning the original root identity for folders and scopes.
+  if (!normalized) return null;
   if (isWithinRoot(normalized, roots.configured) || isWithinRoot(normalized, roots.canonicalConfigured)) return roots.configured;
   return isWithinRoot(normalized, roots.legacy) || isWithinRoot(normalized, roots.canonicalLegacy) ? roots.legacy : null;
+};
+
+const CHATS_ROOT_CACHE_LIMIT = 5000;
+let chatsRootByDirectory: { roots: ChatRoots; byDirectory: Map<string, string | null> } | null = null;
+
+export function getChatsRootFromDirectory(directory: string | null | undefined): string | null {
+  const roots = cachedRoots();
+  if (!directory || !roots) return null;
+  if (chatsRootByDirectory?.roots !== roots) chatsRootByDirectory = { roots, byDirectory: new Map() };
+  const { byDirectory } = chatsRootByDirectory;
+  const cached = byDirectory.get(directory);
+  if (cached !== undefined) return cached;
+  const root = resolveChatsRoot(directory, roots);
+  if (byDirectory.size < CHATS_ROOT_CACHE_LIMIT) byDirectory.set(directory, root);
+  return root;
 }
 
 export function isChatDirectoryPath(directory: string | null | undefined): boolean {
@@ -46,8 +96,17 @@ export function isChatDirectoryForHome(directory: string | null | undefined, hom
   return Boolean(normalized && legacy && isWithinRoot(normalized, legacy));
 }
 
-export function getChatsRootForHome(home: string | null | undefined): string | null {
-  return cachedRoots()?.configured ?? legacyRootForHome(home);
+export function getChatsRoot(): string | null {
+  return cachedRoots()?.configured ?? null;
+}
+
+export function hasConfirmedChatsRoot(): boolean {
+  return chatsRootCacheByRuntime.has(getRuntimeKey());
+}
+
+export function subscribeChatsRoot(listener: () => void): () => void {
+  chatsRootListeners.add(listener);
+  return () => chatsRootListeners.delete(listener);
 }
 
 async function getChatRoots(): Promise<ChatRoots> {
@@ -65,6 +124,8 @@ async function getChatRoots(): Promise<ChatRoots> {
       canonicalLegacy: normalizePath(canonicalLegacyChatsRoot) ?? legacy,
     };
     chatsRootCacheByRuntime.set(runtimeKey, roots);
+    storeRoots(runtimeKey, roots);
+    for (const listener of chatsRootListeners) listener();
     return roots;
   }).catch((error) => {
     chatsRootByRuntime.delete(runtimeKey);
@@ -74,9 +135,12 @@ async function getChatRoots(): Promise<ChatRoots> {
   return pending;
 }
 
-/** Required before a global snapshot can classify or persist managed chats. */
 export async function ensureChatsRootDirectory(): Promise<void> {
   await getChatRoots();
+}
+
+export async function resolveChatsRootDirectory(): Promise<string> {
+  return (await getChatRoots()).configured;
 }
 
 export function warmChatsRootDirectory(): Promise<void> {
@@ -94,17 +158,13 @@ export async function createChatDirectory(now = new Date()): Promise<string> {
   return directory;
 }
 
-export async function deleteChatDirectory(directory: string): Promise<void> {
+async function deleteChatDirectoryWithTransport(directory: string, roots: ChatRoots, fetch: typeof globalThis.fetch): Promise<void> {
   const normalized = normalizePath(directory);
   if (!normalized) return;
-  const runtimeKey = getRuntimeKey();
-  const roots = await getChatRoots();
-  if (getRuntimeKey() !== runtimeKey) throw new Error('Runtime changed while deleting chat directory');
-  // A session may own a descendant, never either shared chats root itself.
   const allowedRoots = [roots.configured, roots.legacy, roots.canonicalConfigured, roots.canonicalLegacy];
   if (allowedRoots.includes(normalized)) return;
   if (!allowedRoots.some(root => isWithinRoot(normalized, root))) return;
-  const response = await runtimeFetch('/api/fs/delete', {
+  const response = await fetch('/api/fs/delete', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path: directory }),
@@ -112,4 +172,23 @@ export async function deleteChatDirectory(directory: string): Promise<void> {
   if (!response.ok && response.status !== 404) {
     throw new Error(`Failed to delete chat directory (${response.status})`);
   }
+}
+
+export async function deleteChatDirectory(directory: string): Promise<void> {
+  if (!normalizePath(directory)) return;
+  const runtimeKey = getRuntimeKey();
+  const roots = await getChatRoots();
+  if (getRuntimeKey() !== runtimeKey) throw new Error('Runtime changed while deleting chat directory');
+  await deleteChatDirectoryWithTransport(directory, roots, runtimeFetch);
+}
+
+export async function captureChatDirectoryCleanup(runtimeKey: string): Promise<(directory: string) => Promise<void>> {
+  const cleanup = await captureRuntimeCleanup(runtimeKey);
+  const roots = await getChatRoots();
+  if (getRuntimeKey() !== runtimeKey) throw new Error('Runtime changed while preparing chat cleanup');
+  return async (directory) => {
+    await cleanup(async ({ fetch }) => {
+      await deleteChatDirectoryWithTransport(directory, roots, fetch);
+    });
+  };
 }

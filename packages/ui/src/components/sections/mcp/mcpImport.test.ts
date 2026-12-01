@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { parseImportedMcpSnippet } from './mcpImport';
+import { applyImportedMcpToDraft, parseImportedMcpSnippet } from './mcpImport';
 
 describe('parseImportedMcpSnippet', () => {
   test('imports OpenCode mcp wrapper config', () => {
@@ -88,7 +88,8 @@ describe('parseImportedMcpSnippet', () => {
     const result = parseImportedMcpSnippet(JSON.stringify({ mcp: { servers: { plain: { type: 'remote', url: 'https://x.example/mcp' } } } }));
     if (!result.ok) throw new Error(result.error);
     expect(result.codemode).toBe('default');
-    expect(result.protocol).toBe('legacy');
+    expect(result.protocol).toBe('auto');
+    expect(result.pool).toBe('default');
   });
 
   test('a local v2 server keeps its startup timeout', () => {
@@ -98,6 +99,8 @@ describe('parseImportedMcpSnippet', () => {
           local: {
             type: 'local',
             command: ['npx', '@playwright/mcp'],
+            cwd: '../tools',
+            pool: false,
             timeout: { startup: 8000, execution: 20000 },
           },
         },
@@ -110,6 +113,11 @@ describe('parseImportedMcpSnippet', () => {
     expect(result.timeoutStartup).toBe('8000');
     expect(result.timeoutExecution).toBe('20000');
     expect(result.disabled).toBe(false);
+    expect(result.cwd).toBe('../tools');
+    expect(result.pool).toBe('off');
+    const draft = applyImportedMcpToDraft(result, { name: 'local' });
+    expect(draft.cwd).toBe('../tools');
+    expect(draft.pool).toBe('off');
   });
 
   test('keeps existing mcpServers wrapper support', () => {
@@ -141,5 +149,32 @@ describe('parseImportedMcpSnippet', () => {
     if (result.ok) throw new Error('Expected import to fail');
     expect(result.error).toContain('Paste one server at a time');
     expect(result.error).toContain('servers in mcp');
+  });
+});
+
+describe('applyImportedMcpToDraft', () => {
+  test('a new server takes the imported name in the form the config accepts', () => {
+    const result = parseImportedMcpSnippet(JSON.stringify({
+      mcpServers: {
+        Roblox_Studio: { command: 'cmd.exe', args: ['/c', 'cd /d %LOCALAPPDATA%\\Roblox && .\\mcp.bat'] },
+      },
+    }));
+    if (!result.ok) throw new Error(result.error);
+
+    expect(applyImportedMcpToDraft(result, { name: '' }, { isNewServer: true }).name).toBe('roblox_studio');
+  });
+
+  test('separators and spaces at the edges of an imported name are dropped', () => {
+    const result = parseImportedMcpSnippet(JSON.stringify({ mcpServers: { ' My Server_ ': { command: 'x' } } }));
+    if (!result.ok) throw new Error(result.error);
+
+    expect(applyImportedMcpToDraft(result, { name: '' }, { isNewServer: true }).name).toBe('my-server');
+  });
+
+  test('an existing server keeps its name', () => {
+    const result = parseImportedMcpSnippet(JSON.stringify({ mcpServers: { Other: { command: 'x' } } }));
+    if (!result.ok) throw new Error(result.error);
+
+    expect(applyImportedMcpToDraft(result, { name: 'current' }, { isNewServer: false }).name).toBe('current');
   });
 });

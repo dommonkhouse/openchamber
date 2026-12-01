@@ -34,6 +34,7 @@ const resetHarness = () => {
   pendingEffects = [];
   runtimeApiBaseUrl = '';
   runtimeKey = 'local';
+  runtimeBearerToken = '';
   runtimeEndpointChangedListener = null;
   desktopInvoke = async () => null;
   desktopHostsGetCalls = 0;
@@ -200,6 +201,7 @@ let homeResolutionHangs = false;
 let finishHomeResolution: () => void = () => undefined;
 let runtimeApiBaseUrl = '';
 let runtimeKey = 'local';
+let runtimeBearerToken = '';
 let runtimeEndpointChangedListener: (() => void) | null = null;
 let desktopInvoke: () => Promise<unknown> = async () => null;
 let desktopHostsGetCalls = 0;
@@ -257,6 +259,7 @@ mock.module('@/lib/i18n', () => ({
 
 mock.module('@/lib/desktop', () => ({
   invokeDesktop: () => desktopInvoke(),
+  isDesktopLocalOriginActive: () => desktopShell && runtimeKey === 'local',
   isDesktopShell: mock(() => desktopShell),
   isVSCodeRuntime: mock(() => false),
 }));
@@ -298,6 +301,7 @@ mock.module('@/stores/useDirectoryStore', () => ({
 }));
 
 mock.module('@/lib/runtime-auth', () => ({
+  getRuntimeBearerTokenSync: () => runtimeBearerToken,
   getRuntimeExtraHeadersSync: mock(() => ({})),
 }));
 
@@ -433,6 +437,17 @@ describe('SessionAuthGate status-check failure behavior', () => {
     expect(text).toContain('host-switcher');
   });
 
+  test('keeps a trusted local desktop window mounted when the status check fails', async () => {
+    resetHarness();
+    desktopShell = true;
+    runtimeBearerToken = 'test-local-token';
+    runtimeFetchRejects = true;
+
+    const text = collectText(await renderGate());
+    expect(text).toContain('child');
+    expect(text).not.toContain('sessionAuth.error.networkTitle');
+  });
+
   test('a login that finds the session alive releases the expired state', async () => {
     // The user logged in from another tab, then pressed "Log in" on this tab's banner.
     resetHarness();
@@ -509,12 +524,12 @@ describe('SessionAuthGate status-check failure behavior', () => {
     const lockedTree = await renderGate();
     const input = findElement(lockedTree, 'input');
     expect(input).not.toBeNull();
-    (input?.props.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'password-a' } });
+    (input?.props.onChange as ((event: { target: { value: string } }) => void) | undefined)?.({ target: { value: 'password-a' } });
 
     const passwordTree = await renderGate();
     const form = findElement(passwordTree, 'form');
     expect(form).not.toBeNull();
-    const pending = (form?.props.onSubmit as (event: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+    const pending = (form?.props.onSubmit as ((event: { preventDefault: () => void }) => Promise<void>) | undefined)?.({ preventDefault: () => undefined });
     await Promise.resolve();
 
     runtimeApiBaseUrl = 'https://host-b.example';
