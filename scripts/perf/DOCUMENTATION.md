@@ -1442,7 +1442,7 @@ The measurement rules are in `.agents/skills/performance-engineering/SKILL.md`, 
 
 | File | Responsibility |
 |---|---|
-| `cdp.mjs` | Chrome launch, target discovery, minimal CDP client. Owns the anti-throttling launch flags and the per-run temporary Chrome profile (`resolveProfileDir`, which also removes the `openchamber-perf-*` profiles earlier runs left: those whose `SingletonLock` symlink names a dead process); `profile:browser` alone keeps a reusable profile, for a manually driven session. |
+| `cdp.mjs` | Chrome launch, target discovery, minimal CDP client. Owns the anti-throttling launch flags and the per-run temporary Chrome profile (`resolveProfileDir`, which also removes the `openchamber-perf-*` profiles earlier runs left: those whose `SingletonLock` symlink names a dead process); `profile:browser` alone keeps a reusable profile, for a manually driven session. `removeTree` removes a directory another process may still be writing into. |
 | `metrics.mjs` | Metric derivations shared by the profilers: growth rates, percentiles, long-task, frame-budget, windowed longest-task, trace-event and per-thread summaries. |
 | `process-cpu.mjs` | CPU per process from cumulative counters: Chrome through browser-level `SystemInfo`, the server and its OpenCode child through `ps`. Context switches (wakes) and idle wakeups per process from macOS `top`, read around the measured window. Unresolved processes are reported as missing, never as zero. |
 | `fixture-provider.mjs` | Deterministic OpenAI-compatible provider: one fixed document at a rate chosen by model name. A prompt from `fixture-conversations.mjs` gets that conversation's scripted answer instead. |
@@ -1468,6 +1468,10 @@ The measurement rules are in `.agents/skills/performance-engineering/SKILL.md`, 
 | `source-map.mjs` | Dependency-free source-map reader for the diagnostic build. |
 | `soak-system.mjs`, `soak-cdp.mjs`, `soak-capture.sh`, `soak-analyze.mjs` | `profile:soak`: OS samplers (ps, footprint, nettop), the light CDP recorder, the privileged packet and exec capture, and the per-second analysis. Every source writes JSON lines or raw text into the run directory, so a cut-short run still analyzes. |
 | `ablations/`, `controls/` | Injected scripts: ablations switch a suspect off, controls create the effect a metric must catch. |
+
+### Why a profile removal starts over instead of retrying the last directory
+
+Chrome's helpers keep writing into `Default` after the main process exits. `fs.rmSync` retries only its final `rmdir`, so a file created after that directory was listed throws `ENOTEMPTY` from inside the walk and the retries never see it. `removeTree` runs the whole removal again, up to ten times, a hundred milliseconds apart and then longer. Removing file by file in our own code would copy Node's walk and still lose to a writer between the listing and the `rmdir`.
 
 ## Why `profile:compare` Measures The Way It Does
 

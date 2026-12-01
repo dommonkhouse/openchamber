@@ -235,6 +235,8 @@ Chrome starts with desktop mouse capabilities on every platform, because a Windo
 
 Windows browser teardown asks Chrome to close over CDP before falling back to killing its owned process tree. Terminating only the main process leaves helpers holding profile files open and can fail profile removal with `EPERM`.
 
+On Linux the same helpers keep writing into `Default` after the main process has exited. `fs.rmSync`'s retries only repeat the final `rmdir`, so a file created after that directory was listed still throws `ENOTEMPTY` from inside the walk and fails the test. `removeTree` in `scripts/perf/cdp.mjs` starts the whole removal again, up to ten times. The browser tests' fixture teardown and the verify browser's profile removal go through it.
+
 The Windows runner explicitly gives itself, its API, Vite and Chrome High process priority. `start /high bun run verify` alone leaves these children at Normal, where windowless runs became slow enough to exceed control API timeouts. Vite runs through its Node entrypoint on Windows so the priority applies to the actual server. Other platforms retain the existing process launches and priorities.
 
 Windows reset reads the global session list directly, including archived and child sessions. The CLI's 4 s control-request budget was too short for cleanup after a server restart; housekeeping can wait up to 120 s for the same raw list the reset already uses for child sessions. Scenario actions retain the CLI and its existing request budgets. Reset follows continuation cursors through the terminal empty page: OpenCode can return a cursor even on a short page. A failed or malformed page, or a repeated cursor, stops the reset before anything is deleted.

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { rmSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { CdpClient, createPageTarget, launchChrome, reservePort, resolveChrome, wait } from './cdp.mjs';
+import { CdpClient, createPageTarget, launchChrome, removeTree, reservePort, resolveChrome, wait } from './cdp.mjs';
 import { createFixtureDir, serveFixture } from './fixture-page.mjs';
 
 let chrome;
@@ -167,6 +167,6 @@ test('JSON tree stays bounded and its tail remains reachable', { skip: !chrome &
       if (browser.exitCode === null) browser.kill('SIGKILL');
     }
     await within(server.close(), 3_000);
-    rmSync(fixture, { recursive: true, force: true });
+    removeTree(fixture);
   }
 });
