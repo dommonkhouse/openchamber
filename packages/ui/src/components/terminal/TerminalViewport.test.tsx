@@ -182,15 +182,14 @@ describe('TerminalViewport integration', () => {
       Element: windowInstance.Element,
       Node: windowInstance.Node,
       Event: windowInstance.Event,
+      CustomEvent: windowInstance.CustomEvent,
+      MutationObserver: windowInstance.MutationObserver,
       MouseEvent: windowInstance.MouseEvent,
       KeyboardEvent: windowInstance.KeyboardEvent,
       DOMRect: windowInstance.DOMRect,
       getComputedStyle: windowInstance.getComputedStyle.bind(windowInstance),
-      requestAnimationFrame: (callback: FrameRequestCallback) => {
-        callback(0);
-        return 1;
-      },
-      cancelAnimationFrame: () => undefined,
+      requestAnimationFrame: windowInstance.requestAnimationFrame.bind(windowInstance),
+      cancelAnimationFrame: windowInstance.cancelAnimationFrame.bind(windowInstance),
       IS_REACT_ACT_ENVIRONMENT: true,
     });
 
@@ -340,6 +339,7 @@ describe('TerminalViewport integration', () => {
     expect(document.activeElement).toBe(menuItem('Copy'));
     const beforeClose = focusCount;
     await press('Escape');
+    await act(async () => windowInstance.happyDOM.waitUntilComplete());
     expect(focusCount).toBeGreaterThan(beforeClose);
   });
 
