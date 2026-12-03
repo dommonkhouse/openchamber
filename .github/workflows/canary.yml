@@ -63,8 +63,14 @@ jobs:
           # after that release and before the one after it; the day and the
           # ever-growing run number order the builds. The release comes from
           # GitHub, which is what npm has too (main's package.json may already
-          # carry a version that is still being released).
-          RELEASE=$(gh release view --json tagName --jq '.tagName' | sed 's/^v//')
+          # carry a version that is still being released). A fork with no full
+          # release yet falls back to package.json, so its nightly still builds
+          # and its first real release orders after these canaries.
+          RELEASE=$(gh release view --json tagName --jq '.tagName' 2>/dev/null | sed 's/^v//' || true)
+          if [ -z "$RELEASE" ]; then
+            RELEASE=$(node -p "require('./package.json').version")
+            echo "no GitHub release yet; basing the canary version on package.json $RELEASE"
+          fi
           test -n "$RELEASE"
           NEXT=$(node -p "const [a, b, c] = '$RELEASE'.split('.').map(Number); [a, b, c + 1].join('.')")
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
