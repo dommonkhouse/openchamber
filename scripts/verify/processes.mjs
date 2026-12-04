@@ -2,6 +2,8 @@ import { execFileSync, spawn } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
+
+import { removeTree } from "../perf/cdp.mjs"
 import process from "node:process"
 import { fileURLToPath } from "node:url"
 
@@ -300,7 +302,7 @@ export const reapStaleStands = async ({ checkout, log, only }) => {
 const cleanFiles = (owner, checkout) => {
   if (Number.isInteger(owner.uiPort)) rmSync(join(checkout, `packages/web/node_modules/.vite-dev-${owner.uiPort}`), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   for (const profile of owner.profiles) {
-    if (temporaryDirectory(profile, /^openchamber-perf-verify-[a-zA-Z0-9]+$/)) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    if (temporaryDirectory(profile, /^openchamber-perf-verify-[a-zA-Z0-9]+$/)) removeTree(profile)
   }
   rmSync(resolve(owner.root), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 }

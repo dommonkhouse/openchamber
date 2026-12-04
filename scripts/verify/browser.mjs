@@ -1,8 +1,8 @@
-import { rmSync, writeFileSync } from "node:fs"
+import { writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import process from "node:process"
 
-import { CdpClient, launchChrome, reservePort, resolveChrome, resolveProfileDir, wait } from "../perf/cdp.mjs"
+import { CdpClient, launchChrome, removeTree, reservePort, resolveChrome, resolveProfileDir, wait } from "../perf/cdp.mjs"
 import { guardedCommand } from "./guard.mjs"
 import { prioritizeWindowsProcess } from "./windows-priority.mjs"
 
@@ -390,7 +390,7 @@ export const startBrowser = async ({ chrome, headed = false, onSpawn }) => {
   })
   const root = await Promise.race([connecting, spawnFailed]).catch((error) => {
     child.kill("SIGKILL")
-    rmSync(profile.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    removeTree(profile.dir)
     throw error
   })
   spawnFailed.catch(() => undefined)

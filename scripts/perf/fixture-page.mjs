@@ -1,8 +1,10 @@
-import { createReadStream, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { createReadStream, mkdirSync, mkdtempSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+
+import { removeTree } from './cdp.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.wasm': 'application/wasm' };
@@ -36,7 +38,7 @@ export const serveFixture = async ({ root, aliases = [] }) => {
     build: { outDir: dist, minify: false, target: 'esnext', reportCompressedSize: false, chunkSizeWarningLimit: Infinity },
   });
   await built.catch((error) => {
-    rmSync(root, { recursive: true, force: true });
+    removeTree(root);
     throw error;
   });
   const server = createServer((request, response) => {
@@ -58,8 +60,7 @@ export const serveFixture = async ({ root, aliases = [] }) => {
     async close() {
       server.closeAllConnections();
       await new Promise((resolve) => { server.close(resolve); });
-      // Chrome's helpers can still be writing into a profile inside the fixture as the main process exits.
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      removeTree(root);
     },
   };
 };

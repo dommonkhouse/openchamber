@@ -129,6 +129,29 @@ const ANTI_THROTTLING_ARGS = [
 
 const TEMPORARY_PROFILE_PREFIX = "openchamber-perf-"
 
+/**
+ * Removes a tree another process may still be writing into, such as a Chrome
+ * profile whose helpers outlive the main process. `rmSync`'s own retries only
+ * repeat the last `rmdir`: a file created after that directory was listed
+ * still throws `ENOTEMPTY` from inside the walk, on Node 22's rimraf and on
+ * the `std::filesystem::remove_all` Node 24 and 26 use. Each attempt starts
+ * the walk over, so the file the previous attempt missed is listed next time.
+ */
+export const removeTree = (dir) => {
+  let lastError
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+      return
+    } catch (error) {
+      lastError = error
+      if (!["ENOTEMPTY", "EBUSY", "EPERM", "EMFILE", "ENFILE"].includes(error.code)) throw error
+      if (attempt < 9) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, (attempt + 1) * 100)
+    }
+  }
+  throw lastError
+}
+
 const isProcessAlive = (pid) => {
   try {
     process.kill(pid, 0)
@@ -182,11 +205,8 @@ export const resolveProfileDir = (explicit, name) => {
     temporary: true,
     /** Removes the profile when `chromeProcess` exits (now, if it already has). */
     removeAfter: (chromeProcess) => {
-      // Chrome's helpers can still be writing into the profile as the main
-      // process exits; the retries ride out the ENOTEMPTY that throws.
-      const remove = () => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-      if (!chromeProcess || chromeProcess.exitCode !== null || chromeProcess.signalCode !== null) remove()
-      else chromeProcess.once("exit", remove)
+      if (!chromeProcess || chromeProcess.exitCode !== null || chromeProcess.signalCode !== null) removeTree(dir)
+      else chromeProcess.once("exit", () => removeTree(dir))
     },
   }
 }
