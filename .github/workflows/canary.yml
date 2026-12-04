@@ -64,8 +64,14 @@ jobs:
           # ever-growing run number order the builds. The release comes from
           # GitHub, which is what npm has too (main's package.json may already
           # carry a version that is still being released).
-          RELEASE=$(gh release view --json tagName --jq '.tagName' | sed 's/^v//')
-          test -n "$RELEASE"
+          # The repo may have no published latest release yet (e.g. a fork
+          # before its first release); skip the nightly quietly then.
+          RELEASE=$(gh release view --json tagName --jq '.tagName' 2>/dev/null | sed 's/^v//' || true)
+          if [ -z "$RELEASE" ]; then
+            echo "No latest release in this repo; skipping the nightly Canary build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           NEXT=$(node -p "const [a, b, c] = '$RELEASE'.split('.').map(Number); [a, b, c + 1].join('.')")
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "version=${NEXT}-canary.$(date -u +%Y%m%d).${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
